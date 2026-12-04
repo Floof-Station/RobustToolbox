@@ -1,0 +1,90 @@
+name: Upstream Update PR
+
+on:
+  schedule:
+    - cron: "47 2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v4.2.2
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.BOT_TOKEN }}
+
+      - name: Find latest upstream release
+        id: release
+        run: |
+          git fetch --no-tags https://github.com/space-wizards/RobustToolbox.git '+refs/tags/v*:refs/tags/v*'
+
+          TAG=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          echo "Latest upstream release: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "master already contains $TAG"
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open update PR
+        if: steps.release.outputs.merged == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          BRANCH="update/$TAG"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            echo "$BRANCH already exists, skipping"
+            exit 0
+          fi
+
+          git push origin "$SHA:refs/heads/$BRANCH"
+
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base master \
+            --head "$BRANCH" \
+            --title "Update to $TAG" \
+            --body "Automated update to upstream $TAG. Merge with \"Create a merge commit\", never squash."
+
+      - name: Close old update PRs
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          CURRENT=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "update/$TAG" --json number --jq '.[0].number // empty')
+
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,headRefName,headRefOid \
+            --jq '.[] | select(.headRefName | startswith("update/v")) | "\(.number) \(.headRefName) \(.headRefOid)"' |
+          while read -r NUMBER BRANCH HEAD; do
+            [ "$BRANCH" = "update/$TAG" ] && continue
+
+            if [ -n "$CURRENT" ]; then
+              COMMENT="Superseded by #$CURRENT."
+            else
+              COMMENT="Superseded: master already contains $TAG."
+            fi
+
+            OLD_TAG="${BRANCH#update/}"
+            if [ "$HEAD" = "$(git rev-parse "$OLD_TAG^{commit}" 2>/dev/null)" ]; then
+              gh pr close "$NUMBER" --repo "$GITHUB_REPOSITORY" --comment "$COMMENT" --delete-branch
+            else
+              gh pr close "$NUMBER" --repo "$GITHUB_REPOSITORY" --comment "$COMMENT Branch kept because it has extra commits."
+            fi
+          done
